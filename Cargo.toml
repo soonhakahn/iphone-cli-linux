@@ -1,0 +1,70 @@
+[package]
+name = "iphone-cli"
+version = "0.1.16"
+edition = "2024"
+license = "MIT"
+description = "Let AI agents read and operate any app on a real iPhone through the accessibility tree. No XCUITest, WebDriverAgent or Xcode signing."
+repository = "https://github.com/HyunSeob/iphone-cli"
+homepage = "https://hyunseob.github.io/iphone-cli/"
+readme = "README.md"
+keywords = ["iphone", "ios", "mcp", "ai-agent", "automation"]
+categories = ["command-line-utilities", "development-tools", "accessibility"]
+
+[lib]
+name = "iphone_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "iph"
+path = "src/main.rs"
+
+[dependencies]
+idevice = { version = "=0.1.68", features = [
+  "usbmuxd",
+  "tcp",
+  "core_device_proxy",
+  "rsd",
+  "xpc",
+  "core_device",
+  "display_stream",
+  "dvt",
+  "amfi",
+  "mobile_image_mounter",
+  "cryptexd",
+  "tss",
+  "heartbeat",
+  "syslog_relay",
+  "remote_pairing",
+] }
+tokio = { version = "1", features = ["full"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+plist = "1.8"
+regex = "1"
+unicode-normalization = "0.1"
+toml = "0.8"
+uuid = { version = "1", features = ["v4"] }
+anyhow = "1"
+futures-util = "0.3"
+mdns-sd = "0.22.1"
+libc = "0.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rquickjs = "0.14"
+sha2 = "0.10"
+shiguredo_mp4 = "2026.5.0"
+# The tunnel's TCP stack (src/tcp, from jktcp).
+rand = "0.9"
+
+[dev-dependencies]
+# src/tcp's tests move the clock by hand.
+tokio = { version = "1", features = ["test-util"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[profile.release]
+opt-level = 3
+debug = false
+strip = true
