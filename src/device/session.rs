@@ -1,0 +1,1164 @@
+//! Everything the daemon holds open for one phone: the tunnel, the
+//! accessibility subscription and the touch-input session.
+
+mod bundles;
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use idevice::{
+    ReadWrite, RsdService,
+    core_device::{
+        AppListEntry, AppServiceClient, ImageFormat, PasteboardServiceClient,
+        ScreenCaptureServiceClient,
+    },
+    os_trace_relay::{OsTraceRelayClient, OsTraceRelayReceiver},
+};
+
+use crate::{
+    ax::{
+        dump::Dump,
+        tree::{BuildOptions, Screen},
+    },
+    config::Config,
+    device::{
+        ax::{ANSWER_AT_LEAST, AxSub},
+        conn::{self, Tunnel},
+        display::{ActiveDisplay, Canvas, DisplayInfo, Space},
+        input::{InputSession, Unaimed},
+        media::{self, MediaControl},
+    },
+    i18n::t,
+    reply::{Fail, Res},
+    tcp::handle::Reset,
+};
+
+const APP_SERVICE: &str = "com.apple.coredevice.appservice";
+
+/// One touch or button gesture. A touch's points are on `on`.
+#[derive(Debug, Clone)]
+pub enum Gesture {
+    Tap { on: Canvas, at: (f64, f64), hold: Duration },
+    DoubleTap { on: Canvas, at: (f64, f64) },
+    Drag { on: Canvas, from: (f64, f64), to: (f64, f64), duration: Duration, motion: crate::device::input::Motion },
+    Button { page: u64, usage: u64, hold: Duration },
+    /// The plan's contacts are normalized on `on`.
+    Pinch { on: Canvas, plan: crate::device::pinch::Plan },
+}
+
+/// How fresh a reading must be.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fresh {
+    /// Ask the phone for a new dump and wait for it.
+    Force,
+    /// Accept the latest dump if it is at most this old.
+    MaxAge(Duration),
+}
+
+/// A cached reading younger than this is reused when a command follows
+/// another one closely (scripts, batches).
+pub const REUSE: Duration = Duration::from_millis(1500);
+
+/// `REUSE`, or `IPH_REUSE_MS` when set (for experiments).
+pub fn reuse() -> Duration {
+    std::env::var("IPH_REUSE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(REUSE)
+}
+/// A slice of daemon time. Only the waiter expires, never a live request.
+pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(14);
+/// The phone's accessibility daemon is not ended more often than this.
+const AX_RESTART_GAP: Duration = Duration::from_secs(120);
+/// Shortest time between the end of one input session and the start of the
+/// next.
+const REOPEN_GAP: Duration = Duration::from_millis(2000);
+/// Longest a housekeeping tick waits for the phone's display service to
+/// answer a new connection.
+const REAP_CONNECT: Duration = Duration::from_secs(3);
+/// Longest a housekeeping tick spends stopping a session's leftover streams:
+/// the connection and one whole stop, `stopAll` fallback included.
+const REAP_WITHIN: Duration = REAP_CONNECT.saturating_add(media::STOP_WITHIN);
+/// Longest the daemon's exit spends stopping leftover streams.
+const SHUTDOWN_REAP_WITHIN: Duration = Duration::from_secs(20);
+const SECOND_PASS_WAIT: Duration = Duration::from_millis(2500);
+
+// Three completed empty first passes were observed repeatedly on a
+// stuck, unlocked phone. Silence alone is also normal during a long read.
+const EMPTY_LIMIT: u64 = 3;
+
+fn ax_stall(empty: u64, unparsed: u64) -> bool {
+    empty >= EMPTY_LIMIT && unparsed == 0
+}
+
+fn restart_eligible(locked: Option<bool>, elapsed: Duration) -> bool {
+    locked == Some(false) && elapsed >= READ_TIMEOUT
+}
+
+pub struct Session {
+    pub udid: String,
+    pub config: Config,
+    pub tunnel: Option<Tunnel>,
+    pub ax: Option<AxSub>,
+    pub(crate) pending_read: Option<(String, crate::actions::ReadArgs)>,
+    pub input: Option<InputSession>,
+    pub(crate) input_used: Instant,
+    /// When the last input session ended, to keep the next one apart from it.
+    input_closed_at: Option<Instant>,
+    /// A system panel came up over the app after the last tap (a Face ID
+    /// prompt, for one). Scrolls sent on the same input session right after
+    /// that moved nothing, with no error (seen once, 2026-11-11), so the next
+    /// gesture starts a new session.
+    pub(crate) input_suspect: bool,
+    /// Input sessions given up after an error, each with the tunnel it ran on
+    /// when that was given up too. Their streams are stopped at the next
+    /// quiet moment (`sweep`).
+    abandoned: Vec<(InputSession, Option<Tunnel>)>,
+    apps: Option<Vec<AppListEntry>>,
+    bundle_ids: bundles::Cache,
+    /// The screen of the last complete reading: its size in points, and the
+    /// display in use then.
+    pub(crate) last_screen: Option<Canvas>,
+    /// Readings that arrived before this moment no longer describe the
+    /// screen (something changed it after they were taken).
+    stale_before: Option<Instant>,
+    /// Counts tunnel (re)connections, for `iph doctor` and logs.
+    pub connects: u64,
+    /// How often, and when last, the phone's accessibility daemon was ended
+    /// because it had stopped answering.
+    pub ax_restarts: u64,
+    ax_restarted_at: Option<Instant>,
+    /// `iph record`: the recording, with its own media stream.
+    pub recorder: crate::record::Recorder,
+    /// Not before this are leftover streams (`reap_media`) tried again,
+    /// after a try that left one running.
+    reap_after: Option<Instant>,
+    /// The daemon was ended and the one the phone started in its place did
+    /// not answer either, or it could not be ended. It is not ended again
+    /// until a reading comes back: on 2026-11-12, after about six ends in
+    /// ten minutes, the phone stopped starting it at all until the phone was
+    /// locked and unlocked.
+    ax_restart_unhelpful: bool,
+    /// The last complete reading showed the home screen, Control Center or
+    /// another of the system's panels. The daemon is not ended for a stall
+    /// there: Control Center during a screen recording gets no answer from
+    /// a new daemon either, and the old one answers again once it is closed
+    /// (2026-11-12).
+    system_in_front: bool,
+    /// Do Not Disturb: whether it is on for this session and what to put back.
+    pub dnd: crate::dnd::State,
+    /// `iph syslog`: the log capture, running or ended and not yet stopped.
+    pub capture: Option<crate::syslog::Capture>,
+    /// How many touchscreens the phone has, one per display, once an input
+    /// session has listed them. Kept across daemons.
+    touchscreens: Option<usize>,
+    /// To ask which display is in use, kept between questions. Gone after an
+    /// error and with the tunnel it runs on.
+    displays: Option<DisplayInfo>,
+}
+
+/// A file URL or path as a plain path without a trailing slash.
+pub(crate) fn plain_path(s: &str) -> String {
+    let s = s.strip_prefix("file://").unwrap_or(s);
+    let raw = s.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            let hex = std::str::from_utf8(&raw[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                bytes.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    let mut path = String::from_utf8_lossy(&bytes).into_owned();
+    while path.len() > 1 && path.ends_with('/') {
+        path.pop();
+    }
+    // The same app is reported under /private/var and /var.
+    path.strip_prefix("/private").map(String::from).unwrap_or(path)
+}
+
+fn is_transport_error(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    [
+        "adapter closed",
+        "broken pipe",
+        "channel recv timeout",
+        "connection reset",
+        "not connected",
+        "timed out",
+        "closed",
+        "unreachable",
+        "eof",
+    ]
+    .iter()
+    .any(|needle| m.contains(needle))
+}
+
+/// A gesture not sent, or a reading not taken, because the display in use
+/// on a phone with several is not known, or changed after the reading.
+pub(crate) fn unaimed(why: &Unaimed) -> Fail {
+    match why {
+        Unaimed::Unknown(_) => Fail::not_sent("display_unknown", why.to_string()).hint(t(
+            "이 폰은 화면이 둘인데 지금 쓰는 화면을 알 수 없습니다. 폰을 접거나 펴는 중일 수 있으니 잠시 뒤 다시 시도하세요.",
+            "This phone has two displays and iph could not tell which one is in use. The phone may be folding or unfolding; wait a moment and try again.",
+        )),
+        Unaimed::Changed { .. } => Fail::not_sent("display_changed", why.to_string()).hint(t(
+            "화면을 읽은 뒤 폰을 접거나 펴거나 돌렸거나, 읽을 때 지금 쓰는 화면을 알 수 없어서 보내지 않았습니다. `iph read`로 다시 읽고 시도하세요.",
+            "The phone was folded, unfolded or turned after the screen was read, or the reading could not tell which display was in use, so nothing was sent. Read it again with `iph read` and retry.",
+        )),
+    }
+}
+
+/// Bound a device call that has no time limit of its own.
+pub(crate) async fn bounded<T, E: std::fmt::Debug>(
+    what: &str,
+    secs: u64,
+    fut: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(Duration::from_secs(secs), fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(format!("{what}: {e:?}")),
+        Err(_) => Err(format!("{what}: no answer within {secs} s")),
+    }
+}
+
+impl Session {
+    pub fn new(udid: String, config: Config) -> Self {
+        let dnd = crate::dnd::State::load(&udid);
+        let touchscreens = std::fs::read_to_string(crate::paths::touchscreens(&udid))
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        Self {
+            udid,
+            config,
+            tunnel: None,
+            ax: None,
+            pending_read: None,
+            input: None,
+            recorder: crate::record::Recorder::Idle,
+            reap_after: None,
+            input_used: Instant::now(),
+            input_closed_at: None,
+            input_suspect: false,
+            abandoned: Vec::new(),
+            apps: None,
+            bundle_ids: Default::default(),
+            last_screen: None,
+            stale_before: None,
+            connects: 0,
+            ax_restarts: 0,
+            ax_restarted_at: None,
+            ax_restart_unhelpful: false,
+            system_in_front: false,
+            dnd,
+            capture: None,
+            touchscreens,
+            displays: None,
+        }
+    }
+
+    /// The phone has more than one display, each with its own touchscreen.
+    pub(crate) fn several_displays(&self) -> bool {
+        self.touchscreens.is_some_and(|n| n > 1)
+    }
+
+    /// The phone has not had an input session yet, so how many displays it
+    /// has is not known.
+    pub(crate) fn displays_unknown(&self) -> bool {
+        self.touchscreens.is_none()
+    }
+
+    fn learn_touchscreens(&mut self, count: usize) {
+        if self.touchscreens == Some(count) {
+            return;
+        }
+        self.touchscreens = Some(count);
+        let saved = crate::paths::ensure_private_dir(&crate::paths::state_dir())
+            .and_then(|()| std::fs::write(crate::paths::touchscreens(&self.udid), count.to_string()));
+        crate::device::ax::trace(|| format!("input: the phone has {count} touchscreens (saved: {saved:?})"));
+    }
+
+    /// The display in use, on a phone with more than one; `None` on any other.
+    /// A phone that does not say fails with `display_unknown`: nothing that
+    /// touches or captures goes on without knowing which display.
+    pub(crate) async fn active_display(&mut self) -> Res<Option<ActiveDisplay>> {
+        self.ask_display().await?.map_err(|why| unaimed(&Unaimed::Unknown(why)))
+    }
+
+    /// `active_display`, with the phone's not saying (the `Err` inside) left
+    /// to the caller: a reading goes on without it.
+    async fn ask_display(&mut self) -> Res<Result<Option<ActiveDisplay>, String>> {
+        if !self.several_displays() {
+            return Ok(Ok(None));
+        }
+        let tunnel = self.ensure_tunnel().await?;
+        let (adapter, rsd) = (tunnel.adapter.clone(), tunnel.rsd.clone());
+        let kept = self.displays.take();
+        let reused = kept.is_some();
+        let mut link = match kept {
+            Some(link) => link,
+            None => match DisplayInfo::open(&adapter, &rsd).await {
+                Ok(link) => link,
+                Err(why) => return Ok(Err(why)),
+            },
+        };
+        let display = match link.active().await {
+            Ok(display) => display,
+            Err(why) => return Ok(Err(why)),
+        };
+        self.displays = Some(link);
+        crate::device::ax::trace(|| format!("display: {} {:?}, link {}", display.unique_id, display.rotation, if reused { "kept" } else { "opened" }));
+        Ok(Ok(Some(display)))
+    }
+
+    /// Mark every reading taken so far as out of date.
+    /// Age of the latest reading, unless it predates `invalidate_readings`.
+    pub(crate) fn reading_age(&self) -> Option<Duration> {
+        let arrived = self.ax.as_ref()?.latest_arrival()?;
+        if self.stale_before.is_some_and(|limit| arrived < limit) {
+            return None;
+        }
+        Some(arrived.elapsed())
+    }
+
+    /// A pending tree may describe the screen before input. Retire its
+    /// channel so a late push cannot be accepted as a post-input answer.
+    pub(crate) fn retire_pending_ax(&mut self) {
+        if self.ax.as_ref().is_some_and(AxSub::invalidate_request) {
+            self.ax = None;
+        }
+    }
+
+    pub fn invalidate_readings(&mut self) {
+        self.retire_pending_ax();
+        self.stale_before = Some(Instant::now());
+    }
+
+    /// Port of an RSD service, for connections made outside `&mut self`.
+    pub async fn service_port(&mut self, name: &str) -> Res<(crate::tcp::handle::AdapterHandle, u16)> {
+        let tunnel = self.ensure_tunnel().await?;
+        let port = tunnel
+            .rsd
+            .services
+            .get(name)
+            .map(|s| s.port)
+            .ok_or_else(|| Fail::not_sent("service_unavailable", format!("{name} is not on offer")))?;
+        Ok((tunnel.adapter.clone(), port))
+    }
+
+    /// Abandon the input session without the orderly close (after an error).
+    pub fn drop_input(&mut self) {
+        if let Some(input) = self.input.take() {
+            self.input_closed_at = Some(Instant::now());
+            self.abandoned.push((input, None));
+        }
+    }
+
+    /// Drop every connection, and end a recording, because of `cause`. The
+    /// next request builds them again.
+    pub fn reset(&mut self, cause: &str) {
+        // Its stream runs on the tunnel being dropped.
+        self.end_capture(&format!("the connection to the phone was reset: {cause}"));
+        let tunnel = self.tunnel.take();
+        if let Some(input) = self.input.take() {
+            self.input_closed_at = Some(Instant::now());
+            self.abandoned.push((input, None));
+        }
+        // The tunnel stays until the stream has been told to stop.
+        if let Some(last) = self.abandoned.last_mut().filter(|(_, t)| t.is_none()) {
+            last.1 = tunnel;
+        }
+        // Its video is stopped once a tunnel is up again (`reap_media`).
+        drop(self.recorder.end(&format!("the connection to the phone was reset: {cause}")));
+        self.ax = None;
+        self.apps = None;
+        self.bundle_ids.clear();
+        self.displays = None;
+    }
+
+    /// The accessibility connection closed. A recording keeps the tunnel
+    /// its video crosses, and only that connection is made again.
+    fn ax_closed(&mut self) {
+        self.refresh_connection();
+        if self.recorder.is_recording() {
+            self.ax = None;
+        } else {
+            self.reset("the accessibility connection closed");
+        }
+    }
+
+    /// Tell the phone to stop the streams of abandoned input sessions. Left
+    /// alone they keep the phone encoding, and after a row of timeouts
+    /// (2026-11-11, with the Mac overloaded) the phone answered ever slower.
+    pub async fn sweep(&mut self) {
+        for (input, tunnel) in std::mem::take(&mut self.abandoned) {
+            input.abandon().await;
+            drop(tunnel);
+        }
+    }
+
+    /// Stop the streams of one session the marker names and nothing here
+    /// owns: from a start cut off, a stop that failed, a closed tunnel, or a
+    /// killed iph. For housekeeping only: it holds the session for up to
+    /// `REAP_WITHIN`.
+    pub(crate) async fn reap_media(&mut self) {
+        if self.reap_after.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        let Some(tunnel) = self.tunnel.as_ref() else { return };
+        let marker = crate::paths::media_session(&self.udid);
+        let live: Vec<String> = self.input.iter().map(InputSession::session_id).chain(self.recorder.session_id()).collect();
+        let Some(id) = media::next_leftover(&marker, &live) else { return };
+        let stopped = tokio::time::timeout(REAP_WITHIN, async {
+            MediaControl::connect(&tunnel.adapter, &tunnel.rsd).await?.stop_own(&id, &marker).await
+        })
+        .await;
+        crate::device::ax::trace(|| match &stopped {
+            Ok(Ok(())) => format!("media: streams of session {id} stopped"),
+            other => format!("media: streams of session {id} still running: {other:?}"),
+        });
+        // Struck: the next one goes at the next tick.
+        self.reap_after = (!matches!(stopped, Ok(Ok(())))).then(|| Instant::now() + Duration::from_secs(30));
+    }
+
+    pub fn connection(&self) -> Option<&str> {
+        self.tunnel.as_ref().map(|t| t.connection.as_str())
+    }
+
+    /// Only invalidate cached connections; commands decide what to do next.
+    /// No input is replayed when a Wi-Fi heartbeat ends.
+    pub(crate) fn refresh_connection(&mut self) {
+        if let Some(why) = self.tunnel.as_ref().and_then(Tunnel::closed) {
+            crate::events::record("connection", "closed", 0, serde_json::json!({ "udid": self.udid, "reason": why }));
+            self.reset(why);
+        }
+    }
+
+    pub async fn ensure_tunnel(&mut self) -> Res<&mut Tunnel> {
+        self.refresh_connection();
+        if self.tunnel.is_none() {
+            // One tunnel at a time: let go of an abandoned one first.
+            self.sweep().await;
+            let tunnel = conn::open_tunnel(&self.udid).await.map_err(|e| {
+                Fail::not_sent("tunnel_failed", format!("{e:#}")).hint(t(
+                    "폰이 같은 Wi-Fi에 있거나 USB로 연결되어 있고 잠금이 풀려 있는지 확인하세요. `iph doctor`로 점검할 수 있습니다.",
+                    "Check that the phone is on the same Wi-Fi or plugged in, and unlocked. Run `iph doctor`.",
+                ))
+            })?;
+            self.connects += 1;
+            self.tunnel = Some(tunnel);
+        }
+        Ok(self.tunnel.as_mut().unwrap())
+    }
+
+    async fn ensure_ax(&mut self) -> Res<()> {
+        self.refresh_connection();
+        if self.ax.as_ref().is_some_and(|a| a.is_closed()) {
+            self.ax_closed();
+        }
+        if self.ax.is_none() {
+            let mut last = None;
+            for attempt in 0..2 {
+                let tunnel = self.ensure_tunnel().await?;
+                let mut adapter = tunnel.adapter.clone();
+                match bounded("accessibility service", 12, AxSub::open(&mut adapter, &tunnel.rsd)).await {
+                    Ok(ax) => {
+                        self.ax = Some(ax);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        if attempt == 0 {
+                            self.reset(&e);
+                        }
+                        last = Some(e);
+                    }
+                }
+            }
+            return Err(Fail::not_sent(
+                "ax_unavailable",
+                last.unwrap_or_else(|| "accessibility service unavailable".into()),
+            )
+            .hint(t(
+                "개발자 모드가 켜져 있고 개발자 디스크 이미지가 연결되어 있어야 합니다. `iph doctor`로 확인하세요.",
+                "Developer Mode must be on and the developer disk image mounted. Run `iph doctor`.",
+            )));
+        }
+        Ok(())
+    }
+
+    /// End the phone's accessibility daemon (`axauditd`) so the phone starts
+    /// a new one. Returns the pid that was ended.
+    ///
+    /// The daemon sometimes goes silent: it runs and takes new connections
+    /// but answers no request, and neither a new tunnel nor another route
+    /// changes that (2026-11-11, twice, both after minutes of work over
+    /// Wi-Fi; the cause is not known). The new one answers at once.
+    async fn restart_ax_daemon(&mut self) -> Result<u32, String> {
+        let mut svc = self.app_service().await.map_err(|f| f.message)?;
+        let processes = bounded("list processes", 10, svc.list_processes()).await?;
+        let pid = processes
+            .iter()
+            .find(|p| {
+                p.executable_url
+                    .as_ref()
+                    .is_some_and(|u| plain_path(&u.relative).ends_with("/axauditd"))
+            })
+            .map(|p| p.pid)
+            .ok_or("axauditd is not among the phone's processes")?;
+        // SIGABRT first: the phone then writes a crash report with every
+        // thread's backtrace, which is the only record of where the daemon
+        // was stuck (Settings > Privacy & Security > Analytics & Improvements
+        // > Analytics Data, "axauditd-…"). SIGKILL after it in case the
+        // daemon does not go.
+        const SIGABRT: u32 = 6;
+        const SIGKILL: u32 = 9;
+        bounded("signal", 10, svc.send_signal(pid, SIGABRT)).await?;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let _ = bounded("signal", 5, svc.send_signal(pid, SIGKILL)).await;
+        Ok(pid)
+    }
+
+    /// One reading of the screen as the raw dump plus its sequence number.
+    /// `full` waits for the second pass (identifiers).
+    pub async fn dump(&mut self, fresh: Fresh, full: bool) -> Res<(u64, Arc<Dump>)> {
+        self.dump_for(fresh, full, None).await
+    }
+
+    async fn dump_for(
+        &mut self,
+        fresh: Fresh,
+        full: bool,
+        mut resume: Option<uuid::Uuid>,
+    ) -> Res<(u64, Arc<Dump>)> {
+        let mut started = Instant::now();
+        let mut restarted = false;
+        let mut reconnects = 0;
+        let retrieving = resume.is_some();
+        let mut second_pass_retries = 0;
+        let mut fresh = fresh;
+        // The connection's counts of empty and not understood answers when
+        // this reading began on it: only what came during the reading tells
+        // how the phone is answering now.
+        let mut base: Option<(Instant, u64, u64)> = None;
+        loop {
+            if let Some(id) = resume {
+                self.refresh_connection();
+                if !self.ax.as_ref().is_some_and(|a| a.matches_request(id)) {
+                    return Err(Fail::not_sent("ax_request_expired", "the screen request is no longer current")
+                        .hint(t("새 화면을 `iph read`로 읽어 주세요.", "Use `iph read` for a new reading.")));
+                }
+            } else {
+                self.ensure_ax().await?;
+            }
+            let ax = self.ax.as_mut().unwrap();
+            if base.is_some_and(|(opened, _, _)| opened != ax.opened) {
+                base = None;
+            }
+            let (_, empty_start, unparsed_start) =
+                *base.get_or_insert_with(|| (ax.opened, ax.empty_count(), ax.unparsed_count()));
+            let usable = match (self.stale_before, ax.latest_arrival()) {
+                (Some(limit), Some(arrived)) => arrived >= limit,
+                _ => true,
+            };
+            let cached = match fresh {
+                Fresh::MaxAge(max) if usable => ax
+                    .latest()
+                    .filter(|(_, _, age)| *age <= max)
+                    .map(|(seq, dump, _)| (seq, dump)),
+                _ => None,
+            };
+            let mut pending = None;
+            let got = match cached {
+                Some(c) => Some(c),
+                None => {
+                    let waiting = Instant::now();
+                    let mut got = None;
+                    while let Ok(at) = ax.request_or_join(resume.take()) {
+                        let left = READ_TIMEOUT.saturating_sub(waiting.elapsed());
+                        if let Some(x) = ax.wait_arrived(at + ANSWER_AT_LEAST, left).await {
+                            crate::device::ax::trace(|| {
+                                let ms = ax.latest_arrival()
+                                    .map(|t| t.saturating_duration_since(at).as_millis())
+                                    .unwrap_or(0);
+                                format!("answer accepted {ms} ms after the request")
+                            });
+                            got = Some(x);
+                            break;
+                        }
+                        // Snapshot pending before lock diagnostics. If a reply
+                        // raced the timer, take it before considering a retry.
+                        pending = ax.pending();
+                        if pending.is_some() || ax.is_closed() {
+                            break;
+                        }
+                        got = ax.wait_arrived(at + ANSWER_AT_LEAST, Duration::ZERO).await;
+                        // A ticket identifies exactly one request, even if it
+                        // completed empty with time left in this wait.
+                        if retrieving || got.is_some() || waiting.elapsed() >= READ_TIMEOUT
+                            || ax.empty_count() - empty_start >= EMPTY_LIMIT
+                        {
+                            break;
+                        }
+                        // A completed empty first pass allows a fresh ask.
+                    }
+                    got
+                }
+            };
+            let Some((seq, dump)) = got else {
+                if !retrieving && ax.is_closed() && reconnects < 2 {
+                    reconnects += 1;
+                    self.ax_closed();
+                    continue;
+                }
+                let empty = ax.empty_count() - empty_start;
+                let unparsed = ax.unparsed_count() - unparsed_start;
+                let up = !ax.is_closed();
+                if retrieving && pending.is_none() {
+                    if !up {
+                        return Err(Fail::not_sent("ax_request_expired", "the accessibility connection closed")
+                            .hint(t("새 화면을 `iph read`로 읽어 주세요.", "Use `iph read` for a new reading.")));
+                    }
+                    return Err(Fail::not_sent("ax_empty", "the request completed with an empty accessibility tree")
+                        .hint(t("새 화면을 `iph read`로 읽어 주세요.", "Use `iph read` for a new reading.")));
+                }
+                let stall = up && ax_stall(empty, unparsed);
+                // Empty answers are also what a locked phone might send; a
+                // daemon that is fine is not ended for that.
+                let check_lock = !retrieving && (empty > 0 || pending.is_some());
+                let locked = if up && check_lock
+                    && let Some(provider) = self.tunnel.as_ref().and_then(|t| t.lockdown.as_deref())
+                {
+                    tokio::time::timeout(Duration::from_secs(2), conn::passcode_locked(provider))
+                        .await.ok().flatten()
+                } else {
+                    None
+                };
+                if locked == Some(true) {
+                    self.retire_pending_ax();
+                }
+                // A quiet open channel cannot tell a lost request from a
+                // slow tree. Do not kill axauditd or repeat the subscription.
+                if let Some(observation) = pending
+                    && locked != Some(true)
+                {
+                    let id = observation.id;
+                    let context = match observation.state {
+                        "additional_only" => t("보충 데이터만 도착했습니다. ", "Only supplementary data arrived. "),
+                        "unparsed" => t("AX 응답을 해석하지 못했습니다. ", "An AX payload could not be decoded. "),
+                        _ => "",
+                    };
+                    let lock_hint = if locked.is_none() {
+                        t("잠금 해제 여부는 확인되지 않았습니다. ", "The phone's lock state is unverified. ")
+                    } else { "" };
+                    let hint = t(
+                        "`iph read --request-id <id>`로 같은 요청을 이어서 기다리세요. tap/find도 이 요청을 기다리므로 입력을 다시 시도하기 전에 결과를 확인하세요. 유실이 의심될 때만 `iph read --reask`를 쓰세요. 진행 중인 읽기가 끊길 수 있습니다.",
+                        "Use `iph read --request-id <id>` to keep waiting. Tap/find share this request. Check the result before retrying input. Only if loss is suspected, `iph read --reask` replaces the request and can interrupt a slow tree.",
+                    );
+                    let message = if observation.unparsed > 0 {
+                        "an AX payload could not be decoded while waiting for the accessibility tree"
+                    } else {
+                        "still waiting for the accessibility tree"
+                    };
+                    return Err(Fail::not_sent("ax_timeout", message)
+                        .with("ax_pending", true)
+                        .with("request_id", id.to_string())
+                        .with("ax_pending_ms", observation.at.elapsed().as_millis() as u64)
+                        .with("ax_state", observation.state)
+                        .with("phone_locked", serde_json::json!(locked))
+                        .with("empty_dumps", empty)
+                        .with("unparsed_dumps", observation.unparsed)
+                        .hint(format!("{context}{lock_hint}{hint}").replace("<id>", &id.to_string())));
+                }
+                let lately = self.ax_restarted_at.is_some_and(|at| at.elapsed() < AX_RESTART_GAP);
+                let mut why_not = "";
+                if restarted {
+                    // The daemon the phone started in its place did not
+                    // answer either.
+                    self.ax_restart_unhelpful = true;
+                }
+                let span = self.ax.as_ref().map_or(Duration::ZERO, AxSub::empty_wait);
+                if stall && locked != Some(true) {
+                    if locked.is_none() {
+                        why_not = "lock state unknown";
+                    } else if !restart_eligible(locked, span) {
+                        why_not = "empty replies may be transient";
+                    } else if restarted {
+                        why_not = "it was already ended once during this reading";
+                    } else if self.system_in_front {
+                        why_not = "the home screen or a system panel was in front";
+                    } else if self.ax_restart_unhelpful {
+                        why_not = "ending it last time did not help";
+                    } else if lately {
+                        why_not = "it was ended less than 2 minutes ago";
+                    } else if !self.config.daemon.restart_accessibility {
+                        why_not = "[daemon] restart_accessibility = false";
+                    }
+                }
+                if stall && locked == Some(false) && why_not.is_empty() {
+                    restarted = true;
+                    let waited = span.as_secs();
+                    let how = format!("sent only empty answers ({empty})");
+                    match self.restart_ax_daemon().await {
+                        Ok(pid) => {
+                            eprintln!(
+                                "[{}] the phone's accessibility daemon {how} for {waited} s; ended it (pid {pid}) so the phone starts a new one",
+                                crate::clock::now_utc()
+                            );
+                            self.ax_restarted_at = Some(Instant::now());
+                            self.ax_restarts += 1;
+                            self.ax = None;
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            started = Instant::now();
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[{}] the phone's accessibility daemon {how} for {waited} s and could not be restarted: {e}",
+                                crate::clock::now_utc()
+                            );
+                            why_not = "ending it failed";
+                            self.ax_restart_unhelpful = true;
+                        }
+                    }
+                }
+                let fail = Fail::not_sent(
+                    "ax_timeout",
+                    format!(
+                        "no accessibility tree within {} ms ({empty} empty, {unparsed} not understood)",
+                        started.elapsed().as_millis(),
+                    ),
+                )
+                .with("phone_locked", locked.map(serde_json::Value::Bool).unwrap_or(serde_json::Value::Null));
+                return Err(if locked == Some(true) {
+                    fail.hint(t("폰이 잠겨 있습니다. 잠금을 풀어 주세요.", "The phone is locked. Unlock it."))
+                } else if stall && locked.is_none() {
+                    fail.with("ax_restart_skipped", why_not).hint(t(
+                        "빈 응답만 받았고 잠금 상태를 확인할 수 없어 서비스를 재시작하지 않았습니다. 폰이 잠금 해제되어 있는지 확인한 뒤 다시 읽으세요.",
+                        "Only empty replies arrived. Lock state is unknown, so the service was left running. Check that the phone is unlocked and read again.",
+                    ))
+                } else if stall && self.system_in_front {
+                    fail.with("ax_restart_skipped", why_not).hint(t(
+                        "폰의 화면 읽기 서비스가 응답하지 않습니다. 홈 화면이나 제어 센터 같은 시스템 화면이 앞에 있습니다. 화면 기록 중에는 제어 센터가 읽히지 않습니다. `iph button home`으로 닫거나 `iph launch`로 앱을 띄운 뒤 다시 읽으세요. 이 두 명령은 화면을 못 읽어도 나갑니다.",
+                        "The phone's screen-reading service is not answering, and the home screen or a system panel such as Control Center is in front. Control Center cannot be read while the screen is being recorded. Close it with `iph button home` or bring an app up with `iph launch`, then read again; both go out without a reading.",
+                    ))
+                } else if stall && self.ax_restart_unhelpful {
+                    fail.with("ax_restart_skipped", why_not).hint(t(
+                        "폰의 화면 읽기 서비스를 다시 띄워도 응답이 없습니다. 폰을 잠갔다가 다시 풀어 주세요.",
+                        "The phone's screen-reading service did not answer after a restart either. Lock the phone and unlock it again.",
+                    ))
+                } else if stall {
+                    fail.with("ax_restart_skipped", why_not).hint(t(
+                        "폰의 화면 읽기 서비스(axauditd)가 빈 응답만 보냈습니다. 잠시 뒤 다시 시도하세요.",
+                        "The phone's screen-reading service (axauditd) returned only empty answers. Try again shortly.",
+                    ))
+                } else if unparsed == 0 {
+                    fail.hint(t("화면을 다시 읽어 주세요.", "Try reading the screen again."))
+                } else {
+                    fail.hint(t(
+                        "화면 읽기 응답을 이해하지 못했습니다. `iph read --raw`로 확인하세요.",
+                        "The screen-reading answers were not understood. Look with `iph read --raw`.",
+                    ))
+                });
+            };
+            if !full {
+                return Ok((seq, dump));
+            }
+            let ax = self.ax.as_mut().unwrap();
+            if let Some(merged) = ax.full(seq) {
+                return Ok((seq, merged));
+            }
+            match ax.wait_full(seq, SECOND_PASS_WAIT).await {
+                Some(merged) => return Ok((seq, merged)),
+                None if retrieving => return Ok((seq, dump)),
+                None => {
+                    // A newer reading replaced this one: take that instead.
+                    if ax.seq() > seq && started.elapsed() < READ_TIMEOUT {
+                        fresh = Fresh::MaxAge(Duration::from_secs(5));
+                        continue;
+                    }
+                    // The second pass sometimes stays away (seen right after
+                    // an input). Ask once more before going on without
+                    // identifiers.
+                    if second_pass_retries < 1 && started.elapsed() < READ_TIMEOUT {
+                        second_pass_retries += 1;
+                        fresh = Fresh::Force;
+                        continue;
+                    }
+                    return Ok((seq, dump));
+                }
+            }
+        }
+    }
+
+    pub async fn screen(&mut self, fresh: Fresh, full: bool, opts: BuildOptions) -> Res<(u64, Screen)> {
+        self.screen_for(fresh, full, opts, None).await
+    }
+
+    pub(crate) async fn screen_for(
+        &mut self,
+        fresh: Fresh,
+        full: bool,
+        opts: BuildOptions,
+        mut resume: Option<uuid::Uuid>,
+    ) -> Res<(u64, Screen)> {
+        let mut fresh = fresh;
+        let mut last = None;
+        // A reading taken while an app is coming to the front can lack the
+        // application's frame; look again rather than hand out a screen
+        // without a size.
+        let attempts = if resume.is_some() { 1 } else { 3 };
+        for _ in 0..attempts {
+            let (seq, dump) = Box::pin(self.dump_for(fresh, full, resume.take())).await?;
+            // A reading goes on without the display when the phone does not
+            // say which is in use (it may be folding): it carries the reason,
+            // and no gesture is sent on it.
+            let (display, display_unknown) = match self.ask_display().await? {
+                Ok(display) => (display, None),
+                Err(why) => {
+                    crate::device::ax::trace(|| format!("display: not told ({why}), the reading goes on without it"));
+                    (None, Some(why))
+                }
+            };
+            let mut screen = Screen::build_on(&dump, opts, display);
+            screen.display_unknown = display_unknown;
+            self.ax_restart_unhelpful = false;
+            self.system_in_front = crate::dnd::system_ui(&screen);
+            if screen.width > 0.0 && screen.height > 0.0 {
+                // The last screen that knew its display stays the one the
+                // unread paths go out on.
+                if screen.display_unknown.is_none() {
+                    self.last_screen = Some(screen.canvas(Space::Screen));
+                }
+                return Ok((seq, screen));
+            }
+            last = Some((seq, screen));
+            fresh = Fresh::Force;
+        }
+        let (seq, mut screen) = last.unwrap();
+        if let Some(last) = &self.last_screen {
+            (screen.width, screen.height) = last.size;
+        }
+        Ok((seq, screen))
+    }
+
+    /// Open the input session if needed. Fails with `not_sent`: nothing has
+    /// been written to the phone when this returns an error.
+    pub async fn ensure_input(&mut self) -> Res<&mut InputSession> {
+        // A media stream that stopped delivering packets no longer holds the
+        // phone's HID gate open.
+        self.refresh_connection();
+        let stale = self
+            .input
+            .as_ref()
+            .is_some_and(|i| i.media_idle_ms().is_none_or(|ms| ms > 2500));
+        if (stale || self.input_suspect)
+            && let Some(old) = self.input.take() {
+                old.close().await;
+                self.input_closed_at = Some(Instant::now());
+            }
+        self.input_suspect = false;
+        if self.input.is_none() {
+            self.sweep().await;
+            // Keep a new session a little apart from the one before it.
+            // (Lost first gestures turned out to be touches sent before the
+            // phone had opened the session's devices, which
+            // `InputSession::open` now waits for; the gap stays as a margin.
+            // `IPH_REOPEN_GAP_MS` overrides it.)
+            if let Some(closed) = self.input_closed_at {
+                let gap = std::env::var("IPH_REOPEN_GAP_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .map(Duration::from_millis)
+                    .unwrap_or(REOPEN_GAP);
+                let since = closed.elapsed();
+                if since < gap {
+                    tokio::time::sleep(gap - since).await;
+                }
+            }
+            let mut last = String::new();
+            for attempt in 0..2 {
+                let video = self.config.daemon.screen_video;
+                let marker = crate::paths::media_session(&self.udid);
+                let several = self.several_displays();
+                let tunnel = self.ensure_tunnel().await?;
+                let mut adapter = tunnel.adapter.clone();
+                match bounded("input session", 20, InputSession::open(&mut adapter, &mut tunnel.rsd, video, marker, several)).await {
+                    Ok(s) => {
+                        if let Some(count) = s.touchscreen_count() {
+                            self.learn_touchscreens(count);
+                        }
+                        self.input = Some(s);
+                        break;
+                    }
+                    Err(e) => {
+                        last = e;
+                        if attempt == 0 && is_transport_error(&last) {
+                            self.reset(&last);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            if self.input.is_none() {
+                return Err(Fail::not_sent("input_unavailable", last).hint(t(
+                    "터치 입력에는 개발자 디스크 이미지의 display service가 필요합니다. `iph doctor`로 확인하세요.",
+                    "Touch input needs the display service from the developer disk image. Run `iph doctor`.",
+                )));
+            }
+        }
+        self.input_used = Instant::now();
+        Ok(self.input.as_mut().unwrap())
+    }
+
+    /// Send one gesture. The phone sometimes closes the input connections on
+    /// its own (it answers the next report with a reset, seen 2026-11-11);
+    /// iph only finds out when it writes. When that write fails before a
+    /// single report went out, nothing reached the phone, so a new session is
+    /// opened and the gesture is sent once more. A gesture that failed
+    /// halfway is never repeated.
+    pub async fn send_gesture(&mut self, gesture: Gesture) -> Res<()> {
+        self.retire_pending_ax();
+        for attempt in 0..2 {
+            let input = self.ensure_input().await?;
+            let before = input.reports_sent();
+            let sent = match &gesture {
+                Gesture::Tap { on, at, hold } => input.tap(on, *at, *hold).await,
+                Gesture::DoubleTap { on, at } => input.double_tap(on, *at).await,
+                Gesture::Drag { on, from, to, duration, motion } => input.drag(on, *from, *to, *duration, *motion).await,
+                Gesture::Button { page, usage, hold } => input.button(*page, *usage, *hold).await,
+                Gesture::Pinch { on, plan } => input.pinch(on, plan).await,
+            };
+            let Err(e) = sent else {
+                return Ok(());
+            };
+            if let Some(why) = e.downcast_ref::<Unaimed>() {
+                return Err(unaimed(why));
+            }
+            let untouched = input.reports_sent() == before;
+            self.drop_input();
+            if attempt == 0 && untouched {
+                crate::device::ax::trace(|| format!("gesture not sent ({e:#}); trying once on a new session"));
+                eprintln!("[{}] input connection was closed ({e:#}); sending again on a new session", crate::clock::now_utc());
+                continue;
+            }
+            return Err(Fail::unknown("input_failed", format!("{e:#}")).hint(t(
+                "입력이 나갔을 수 있습니다. 다시 보내지 말고 `iph read`로 화면을 확인하세요.",
+                "The input may have gone out. Do not resend; check the screen with `iph read`.",
+            )));
+        }
+        unreachable!("the loop returns on its second pass")
+    }
+
+    /// Close the input session when it has not been used for a while; the
+    /// media stream keeps the phone encoding video.
+    pub async fn close_idle_input(&mut self) {
+        let idle = Duration::from_secs(self.config.daemon.input_idle_secs);
+        if self.input.is_some() && self.input_used.elapsed() > idle
+            && let Some(s) = self.input.take() {
+                s.close().await;
+                self.input_closed_at = Some(Instant::now());
+            }
+    }
+
+    /// End the input session now.
+    pub async fn close_input(&mut self) {
+        if let Some(s) = self.input.take() {
+            s.close().await;
+            self.input_closed_at = Some(Instant::now());
+        }
+    }
+
+    /// With `input_idle_secs = 0` the input session ends with each command,
+    /// so the phone shows "screen sharing" only while input is being sent.
+    /// For apps that hide their content or complain while the screen is
+    /// shared. Every input then pays for a new session (3 to 4 s).
+    pub async fn close_input_if_unheld(&mut self) {
+        if self.config.daemon.input_idle_secs == 0
+            && let Some(s) = self.input.take() {
+                s.close().await;
+                self.input_closed_at = Some(Instant::now());
+            }
+    }
+
+    pub async fn shutdown(&mut self) {
+        if let Some(video) = self.recorder.end("the daemon stopped") {
+            video.stop().await;
+        }
+        if let Some(s) = self.input.take() {
+            s.close().await;
+        }
+        self.sweep().await;
+        // A reset leaves a recording's video with no tunnel to stop it over,
+        // and the phone keeps it for its RTCP timeout, an hour.
+        let leftovers = media::marked(&crate::paths::media_session(&self.udid)).len();
+        if leftovers > 0 {
+            let _ = tokio::time::timeout(SHUTDOWN_REAP_WITHIN, async {
+                if self.ensure_tunnel().await.is_ok() {
+                    for _ in 0..leftovers {
+                        self.reap_after = None;
+                        self.reap_media().await;
+                    }
+                }
+            })
+            .await;
+        }
+        self.reset("the daemon stopped");
+    }
+
+    pub(crate) async fn rsd_client<T>(&mut self) -> Res<T>
+    where
+        T: RsdService,
+    {
+        let mut last = String::new();
+        for attempt in 0..2 {
+            let tunnel = self.ensure_tunnel().await?;
+            let mut adapter = tunnel.adapter.clone();
+            match bounded("connect", 12, T::connect_rsd(&mut adapter, &mut tunnel.rsd)).await {
+                Ok(c) => return Ok(c),
+                Err(e) => {
+                    last = e;
+                    if attempt == 0 && is_transport_error(&last) {
+                        self.reset(&last);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(Fail::not_sent(
+            "service_unavailable",
+            format!("{}: {last}", T::rsd_service_name()),
+        ))
+    }
+
+    pub async fn app_service(&mut self) -> Res<AppServiceClient<Box<dyn ReadWrite>>> {
+        self.rsd_client().await
+    }
+
+    /// The phone's log stream, filtered to one process when `pid` is given,
+    /// and its reset. Dropped on any path, here or later, the stream resets
+    /// its connection rather than closing it, which would hold the relay for
+    /// the next capture.
+    pub async fn os_trace(&mut self, pid: Option<u32>) -> Res<(OsTraceRelayReceiver, Reset)> {
+        let name = OsTraceRelayClient::rsd_service_name();
+        let unavailable = |e: String| Fail::not_sent("service_unavailable", format!("{name}: {e}"));
+        // As `rsd_client`: a tunnel that died under the session is rebuilt once.
+        let mut attempt = 0;
+        let mut stream = loop {
+            let (mut adapter, port) = self.service_port(&name).await?;
+            match bounded("connect", 12, adapter.connect(port)).await {
+                Ok(stream) => break stream,
+                Err(e) if attempt == 0 && is_transport_error(&e) => {
+                    attempt += 1;
+                    self.reset(&e);
+                }
+                Err(e) => return Err(unavailable(e)),
+            }
+        };
+        let reset = stream.reset_on_drop();
+        let started = match OsTraceRelayClient::from_stream(Box::new(stream)).await {
+            Ok(client) => bounded("start_trace", 12, client.start_trace(pid)).await,
+            Err(e) => Err(format!("{e:?}")),
+        };
+        started.map(|receiver| (receiver, reset)).map_err(unavailable)
+    }
+
+    pub async fn pasteboard(&mut self) -> Res<PasteboardServiceClient<Box<dyn ReadWrite>>> {
+        self.rsd_client().await
+    }
+
+    pub async fn list_apps(&mut self, refresh: bool) -> Res<Vec<AppListEntry>> {
+        if refresh || self.apps.is_none() {
+            let streams = streams_apps(self.ensure_tunnel().await?);
+            let apps = fetch_apps(self.app_service().await?, streams).await
+                .map_err(|e| Fail::not_sent("apps_failed", e))?;
+            self.apps = Some(apps);
+            self.bundle_ids.clear();
+        }
+        Ok(self.apps.clone().unwrap_or_default())
+    }
+
+    pub async fn screenshot_png(&mut self) -> Res<Vec<u8>> {
+        let display = self.active_display().await?;
+        let mut svc: ScreenCaptureServiceClient<Box<dyn ReadWrite>> = self.rsd_client().await?;
+        bounded("screenshot", 20, svc.take_screenshot(display.as_ref().map(|d| d.unique_id.as_str()), ImageFormat::Png))
+            .await
+            .map_err(|e| Fail::not_sent("screenshot_failed", e))
+    }
+}
+
+// iOS 27 advertises a streaming list and never answers plain listapps.
+fn streams_apps(tunnel: &Tunnel) -> bool {
+    tunnel.rsd.services.get(APP_SERVICE).is_some_and(|svc| {
+        svc.features.as_ref().is_some_and(|f| f.iter().any(|x| x == "com.apple.coredevice.feature.streamapplist"))
+    })
+}
+
+async fn fetch_apps(mut svc: AppServiceClient<Box<dyn ReadWrite>>, streams: bool) -> Result<Vec<AppListEntry>, String> {
+    if streams {
+        use futures_util::TryStreamExt;
+        bounded("stream app list", 30, svc.stream_apps(true, true, false, false, true).try_collect()).await
+    } else {
+        bounded("list apps", 30, svc.list_apps(true, true, false, false, true)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Session, Unaimed, ax_stall, plain_path, unaimed};
+
+    #[tokio::test]
+    async fn a_reading_on_a_phone_not_known_to_have_two_displays_asks_for_no_display() {
+        // No tunnel is open: asking would have to connect to a phone that
+        // does not exist, and fail.
+        let mut session = Session::new("no-such-phone-0000".into(), crate::config::Config::default());
+        for touchscreens in [None, Some(1)] {
+            session.touchscreens = touchscreens;
+            assert_eq!(session.active_display().await.unwrap(), None, "{touchscreens:?}");
+        }
+        assert!(session.tunnel.is_none());
+    }
+
+    #[test]
+    fn a_display_that_cannot_be_told_asks_to_wait_not_for_doctor() {
+        let unknown = unaimed(&Unaimed::Unknown("display info: no answer within 5 s".into()));
+        assert_eq!(unknown.code, "display_unknown");
+        assert!(!unknown.hint.as_deref().unwrap().contains("doctor"));
+        let changed = unaimed(&Unaimed::Changed { read: "951x669".into(), now: "669x951".into() });
+        assert_eq!(changed.code, "display_changed");
+        assert!(changed.hint.as_deref().unwrap().contains("iph read"));
+    }
+
+    #[test]
+    fn paths_compare_across_spellings() {
+        assert_eq!(
+            plain_path("file:///private/var/containers/Bundle/Application/AB/My%20App.app/"),
+            "/var/containers/Bundle/Application/AB/My App.app"
+        );
+        assert_eq!(plain_path("/Applications/Preferences.app"), "/Applications/Preferences.app");
+        assert_eq!(plain_path("file:///Applications/%EB%A9%94%EB%AA%A8.app/x"), "/Applications/메모.app/x");
+    }
+
+    #[test]
+    fn only_repeated_empty_answers_justify_restart() {
+        use super::{READ_TIMEOUT, restart_eligible};
+        assert!(!restart_eligible(None, READ_TIMEOUT));
+        assert!(!restart_eligible(Some(true), READ_TIMEOUT));
+        assert!(!restart_eligible(Some(false), std::time::Duration::from_secs(4)));
+        assert!(restart_eligible(Some(false), READ_TIMEOUT));
+        assert!(!ax_stall(0, 0));
+        assert!(!ax_stall(2, 0));
+        assert!(ax_stall(3, 0));
+        assert!(!ax_stall(3, 1));
+    }
+}
